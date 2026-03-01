@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Inject total distance into a TCX file, distributing across trackpoints by elapsed time."""
+
+import argparse
+import sys
+from datetime import datetime, timezone
+from lxml import etree
+
+
+def parse_iso(text):
+    """Parse ISO 8601 timestamp, handling both Z and +00:00 suffixes."""
+    text = text.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    return datetime.fromisoformat(text)
+
+
+def find_child(parent, local_name, ns):
+    """Find a child element by local name, trying namespaced then bare."""
+    if ns:
+        el = parent.find(f"{{{ns}}}{local_name}")
+        if el is not None:
+            return el
+    return parent.find(local_name)
+
+
+def set_or_create_child(parent, local_name, value, ns, after=None):
+    """Set text of an existing child or create one. Returns the element.
+
+    after: list of local names — insert after the last one found, or append.
+    """
+    el = find_child(parent, local_name, ns)
+    if el is not None:
+        el.text = value
+        return el
+    # Create new element in the same namespace as parent
+    tag = f"{{{ns}}}{local_name}" if ns else local_name
+    el = etree.SubElement(parent, tag)
+    el.text = value
+    # Reposition: move after the last matching sibling in 'after' list
+    if after:
+        insert_pos = None
+        for sib_name in after:
+            sib = find_child(parent, sib_name, ns)
+            if sib is not None:
+                insert_pos = list(parent).index(sib) + 1
+        if insert_pos is not None:
+            parent.remove(el)
+            parent.insert(insert_pos, el)
+    return el
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Inject distance into a TCX file, distributed proportionally by time."
+    )
+    parser.add_argument("tcx_file", help="Input TCX file")
+    parser.add_argument("distance_km", type=float, help="Total distance in kilometers")
+    parser.add_argument("--output", "-o", help="Output file (default: overwrite input)")
+    args = parser.parse_args()
+
+    total_distance_m = args.distance_km * 1000.0
+
+    tree = etree.parse(args.tcx_file)
+    root = tree.getroot()
+
+    # Auto-detect namespace from root element
+    ns = etree.QName(root.tag).namespace or ""
+    nsmap = {"tcx": ns} if ns else {}
+
+    # Find all Laps
+    laps = root.findall(".//tcx:Lap", nsmap) if ns else root.findall(".//Lap")
+    if not laps:
+        print("Error: no <Lap> elements found.", file=sys.stderr)
+        sys.exit(1)
+
+    # Compute each lap's duration to distribute distance proportionally
+    lap_durations = []
+    lap_trackpoints = []
+    for lap in laps:
+        tts = find_child(lap, "TotalTimeSeconds", ns)
+        if tts is not None and tts.text:
+            lap_durations.append(float(tts.text))
+        else:
+            # Fall back to computing from trackpoint timestamps
+            track = find_child(lap, "Track", ns)
+            tps = track.findall(f"{{{ns}}}Trackpoint" if ns else "Trackpoint") if track is not None else []
+            if len(tps) >= 2:
+                t0 = parse_iso(find_child(tps[0], "Time", ns).text)
+                t1 = parse_iso(find_child(tps[-1], "Time", ns).text)
+                lap_durations.append((t1 - t0).total_seconds())
+            else:
+                lap_durations.append(0.0)
+        # Collect trackpoints for this lap
+        track = find_child(lap, "Track", ns)
+        tps = track.findall(f"{{{ns}}}Trackpoint" if ns else "Trackpoint") if track is not None else []
+        lap_trackpoints.append(tps)
+
+    total_duration = sum(lap_durations)
+    if total_duration <= 0:
+        print("Error: total duration is zero — cannot distribute distance.", file=sys.stderr)
+        sys.exit(1)
+
+    total_tp_count = sum(len(tps) for tps in lap_trackpoints)
+
+    # Process each lap
+    for i, (lap, tps, lap_dur) in enumerate(zip(laps, lap_trackpoints, lap_durations)):
+        lap_distance = total_distance_m * (lap_dur / total_duration)
+
+        # Set lap-level DistanceMeters
+        set_or_create_child(lap, "DistanceMeters", f"{lap_distance:.1f}", ns,
+                            after=["TotalTimeSeconds"])
+
+        if len(tps) < 2:
+            # Single trackpoint gets the full lap distance
+            if tps:
+                set_or_create_child(tps[0], "DistanceMeters", f"{lap_distance:.1f}", ns,
+                                    after=["Extensions", "Cadence", "HeartRateBpm",
+                                           "AltitudeMeters", "Position", "Time"])
+            continue
+
+        # Parse timestamps and compute cumulative distance by elapsed time
+        times = []
+        for tp in tps:
+            time_el = find_child(tp, "Time", ns)
+            times.append(parse_iso(time_el.text))
+
+        t0 = times[0]
+        t_end = times[-1]
+        span = (t_end - t0).total_seconds()
+
+        for j, tp in enumerate(tps):
+            if span > 0:
+                frac = (times[j] - t0).total_seconds() / span
+            else:
+                frac = 0.0
+            dist = lap_distance * frac
+            set_or_create_child(tp, "DistanceMeters", f"{dist:.1f}", ns,
+                                after=["Extensions", "Cadence", "HeartRateBpm",
+                                       "AltitudeMeters", "Position", "Time"])
+
+    # Write output
+    out_path = args.output or args.tcx_file
+    tree.write(out_path, xml_declaration=True, encoding="UTF-8")
+
+    print(f"Laps: {len(laps)}, Trackpoints: {total_tp_count}, "
+          f"Distance: {total_distance_m:.0f}m ({args.distance_km:.2f}km)",
+          file=sys.stderr)
+    print(f"Written to: {out_path}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
